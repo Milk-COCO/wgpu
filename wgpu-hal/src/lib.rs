@@ -573,6 +573,8 @@ pub enum SurfaceError {
     Timeout,
     #[error("The window is occluded (e.g. minimized or behind another window). Try again once the window is no longer occluded.")]
     Occluded,
+    #[error("The surface does not support the requested scaling mode")]
+    UnsupportedScalingMode,
     #[error(transparent)]
     Device(#[from] DeviceError),
     #[error("Other reason: {0}")]
@@ -711,6 +713,14 @@ pub trait Surface: WasmNotSendSync {
     type A: Api;
 
     /// Configure `self` to use `device`.
+    ///
+    /// Returns [`SurfaceError::UnsupportedScalingMode`] when
+    /// [`SurfaceConfiguration::scaling_mode`] is an explicit mode this backend
+    /// cannot apply; [`wgt::SurfaceScalingMode::Auto`] may fall back to the
+    /// platform default instead.
+    ///
+    /// A failed configuration may leave the surface unconfigured: some backends
+    /// release the previous swapchain before they can report the failure.
     ///
     /// # Safety
     ///
@@ -2346,6 +2356,23 @@ pub struct SurfaceCapabilities {
     ///
     /// Must be at least one.
     pub composite_alpha_modes: Vec<wgt::CompositeAlphaMode>,
+
+    /// List of supported scaling modes.
+    ///
+    /// `wgt::SurfaceScalingMode::Auto` resolves to the first supported mode in
+    /// the fixed order `Stretch`, `AspectRatio`, `OneToOne`; the order of this
+    /// list is not significant.
+    ///
+    /// Backends that cannot query this should report what the platform
+    /// documents; a mode listed here may still be rejected when the swapchain is
+    /// created, in which case the backend must return
+    /// [`SurfaceError::UnsupportedScalingMode`] for an explicit mode, or fall
+    /// back to the platform default for `wgt::SurfaceScalingMode::Auto`.
+    ///
+    /// May be empty, which means this backend cannot control how a swapchain
+    /// image is mapped onto a surface of a different extent and will use the
+    /// platform default. `Auto` is never listed.
+    pub scaling_modes: Vec<wgt::SurfaceScalingMode>,
 }
 
 impl SurfaceCapabilities {
@@ -2900,6 +2927,14 @@ pub struct SurfaceConfiguration {
     pub present_mode: wgt::PresentMode,
     /// Alpha composition mode.
     pub composite_alpha_mode: wgt::CompositeAlphaMode,
+    /// How a swapchain image is mapped onto a surface of a different extent.
+    ///
+    /// `wgpu-core` resolves `Auto` to one of
+    /// `SurfaceCapabilities::scaling_modes` before configuring the surface. A
+    /// backend can also receive `Auto` after `wgpu-core` retries with the
+    /// platform default when it refused the resolved mode, and it can receive
+    /// `Auto` even when `scaling_modes` is non-empty.
+    pub scaling_mode: wgt::SurfaceScalingMode,
     /// Format of the surface textures.
     pub format: wgt::TextureFormat,
     /// Color space in which the presentation engine interprets the surface

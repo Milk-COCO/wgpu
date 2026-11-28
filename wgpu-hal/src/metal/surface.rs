@@ -341,6 +341,35 @@ impl crate::Surface for super::Surface {
         let colorspace = colorspace_name.and_then(|name| CGColorSpace::with_name(Some(name)));
         render_layer.setColorspace(colorspace.as_deref());
 
+        // `CALayer.contentsGravity` decides how the drawable is mapped onto the
+        // layer's bounds when the two sizes differ. `kCAGravityResize`, the
+        // default, stretches; `kCAGravityResizeAspect` preserves the aspect
+        // ratio; a position-only gravity leaves the drawable at its intrinsic
+        // size. `kCAGravityResizeAspectFill` is not used because it fills the
+        // bounds by cropping the image.
+        // https://developer.apple.com/documentation/quartzcore/calayer/contentsgravity
+        let gravity = match config.scaling_mode {
+            wgt::SurfaceScalingMode::AspectRatio => {
+                // SAFETY: `kCAGravity*` are immutable Core Animation constants.
+                unsafe { objc2_quartz_core::kCAGravityResizeAspect }
+            }
+            wgt::SurfaceScalingMode::Auto | wgt::SurfaceScalingMode::Stretch => {
+                // SAFETY: as above.
+                unsafe { objc2_quartz_core::kCAGravityResize }
+            }
+            wgt::SurfaceScalingMode::OneToOne => {
+                // Position-only gravity: the drawable keeps its intrinsic size.
+                // `contentsAreFlipped` tells us which corner is the visual top-left.
+                // SAFETY: as above.
+                if render_layer.contentsAreFlipped() {
+                    unsafe { objc2_quartz_core::kCAGravityBottomLeft }
+                } else {
+                    unsafe { objc2_quartz_core::kCAGravityTopLeft }
+                }
+            }
+        };
+        render_layer.setContentsGravity(gravity);
+
         // this gets ignored on iOS for certain OS/device combinations (iphone5s iOS 10.3)
         render_layer.setMaximumDrawableCount(config.maximum_frame_latency as usize + 1);
         render_layer.setDrawableSize(drawable_size);

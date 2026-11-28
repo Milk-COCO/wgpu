@@ -812,6 +812,12 @@ impl Surface {
             format_capabilities: hal_caps.formats,
             present_modes: hal_caps.present_modes,
             alpha_modes: hal_caps.composite_alpha_modes,
+            // `Auto` is a request, never a capability.
+            scaling_modes: hal_caps
+                .scaling_modes
+                .into_iter()
+                .filter(|mode| *mode != wgt::SurfaceScalingMode::Auto)
+                .collect(),
             usages,
         })
     }
@@ -998,6 +1004,7 @@ impl Surface {
             maximum_frame_latency,
             present_mode: config.present_mode,
             composite_alpha_mode: config.alpha_mode,
+            scaling_mode: config.scaling_mode,
             format: config.format,
             color_space: config.color_space,
             extent: wgt::Extent3d {
@@ -1033,9 +1040,12 @@ impl Surface {
             (previous_device, user_callbacks) = self.take_presentation(&mut presentation);
 
             let surface_raw = self.raw(device.backend()).unwrap();
+            // The mode `Auto` resolved to, used to decide whether the fallback
+            // retry can change anything.
+            let resolved_scaling_mode = hal_config.scaling_mode;
             // `command_indices` serializes these calls with other queue
             // operations. For the same device, hold it across both calls.
-            let result = {
+            let mut result = {
                 let same_device = match previous_device {
                     Some(previous_device) if Arc::ptr_eq(&previous_device, device) => true,
                     Some(previous_device) => {
@@ -1050,6 +1060,17 @@ impl Surface {
                 }
                 unsafe { surface_raw.configure(device.raw(), &hal_config) }
             };
+            // `Auto` promises a fallback to the platform default, so a backend
+            // that refuses the mode `Auto` resolved to must still be given the
+            // chance to fall back. Re-sending an unresolved `Auto` cannot help.
+            if matches!(result, Err(hal::SurfaceError::UnsupportedScalingMode))
+                && config.scaling_mode == wgt::SurfaceScalingMode::Auto
+                && resolved_scaling_mode != wgt::SurfaceScalingMode::Auto
+            {
+                hal_config.scaling_mode = wgt::SurfaceScalingMode::Auto;
+                let _command_indices = device.command_indices.write();
+                result = unsafe { surface_raw.configure(device.raw(), &hal_config) };
+            }
             match result {
                 Ok(()) => {
                     *presentation = Some(Presentation {
@@ -1064,6 +1085,10 @@ impl Surface {
                     | hal::SurfaceError::Lost
                     | hal::SurfaceError::Occluded
                     | hal::SurfaceError::Timeout => E::InvalidSurface,
+                    hal::SurfaceError::UnsupportedScalingMode => E::UnsupportedScalingMode {
+                        requested: config.scaling_mode,
+                        available: caps.scaling_modes.clone(),
+                    },
                     hal::SurfaceError::Device(error) => E::Device(device.handle_hal_error(error)),
                     hal::SurfaceError::Other(message) => {
                         log::error!("surface configuration failed: {message}");

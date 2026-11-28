@@ -580,6 +580,15 @@ impl crate::Adapter for super::Adapter {
                 wgt::CompositeAlphaMode::Opaque,
                 wgt::CompositeAlphaMode::PreMultiplied,
             ],
+            // `CALayer.contentsGravity` can stretch (`resize`), preserve the
+            // aspect ratio (`resizeAspect`), or leave the drawable at its
+            // intrinsic size (a position-only gravity, used for `OneToOne`).
+            // https://developer.apple.com/documentation/quartzcore/calayer/contentsgravity
+            scaling_modes: vec![
+                wgt::SurfaceScalingMode::Stretch,
+                wgt::SurfaceScalingMode::AspectRatio,
+                wgt::SurfaceScalingMode::OneToOne,
+            ],
 
             current_extent: Some(surface.dimensions()),
             usage: wgt::TextureUses::COLOR_TARGET

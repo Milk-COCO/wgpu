@@ -96,6 +96,7 @@ impl Surface<'_> {
             desired_maximum_frame_latency: 2,
             present_mode: *caps.present_modes.first()?,
             alpha_mode: wgt::CompositeAlphaMode::Auto,
+            scaling_mode: wgt::SurfaceScalingMode::Auto,
             view_formats: vec![],
         })
     }
@@ -104,6 +105,12 @@ impl Surface<'_> {
     ///
     /// If the surface is already configured, this will wait for the GPU to come idle
     /// before recreating the swapchain to prevent race conditions.
+    ///
+    /// If the platform cannot create a swapchain for the configuration, the
+    /// surface is left unconfigured, so a later
+    /// [`Surface::get_current_texture`] returns an error until `configure`
+    /// succeeds. Validation errors are reported before the previous
+    /// configuration is replaced.
     ///
     /// # Validation Errors
     /// - Submissions that happen _during_ the configure may cause the
@@ -114,6 +121,10 @@ impl Surface<'_> {
     /// - Texture format requested is unsupported on the surface.
     /// - The requested color space is unsupported for the requested format
     ///   (see [`SurfaceCapabilities::format_capabilities`]).
+    /// - The requested scaling mode is unsupported on the surface
+    ///   (see [`SurfaceCapabilities::scaling_modes`]). On the web backend this
+    ///   is reported as a lost surface instead of a panic, since there is no
+    ///   `catch_unwind` there to recover an abort.
     /// - `config.width` or `config.height` is zero.
     pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {
         self.inner.configure(&device.inner, config);

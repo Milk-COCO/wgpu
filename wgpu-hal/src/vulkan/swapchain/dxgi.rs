@@ -643,6 +643,14 @@ impl Surface for DxgiSurface {
     ) -> Result<Box<dyn Swapchain>, crate::SurfaceError> {
         profiling::scope!("DxgiSurface::create_swapchain");
 
+        // The swapchain is created with the `DXGI_SCALING` value that honors the
+        // requested mode; an explicit mode this target cannot honor is reported.
+        let scaling =
+            match dxgi::swapchain::map_requested_scaling(config.scaling_mode, &self.target) {
+                Some(scaling) => scaling,
+                None => return Err(crate::SurfaceError::UnsupportedScalingMode),
+            };
+
         // `Surface::configure` already released the resources of the old swapchain. DXGI allows
         // only one swapchain per window, so the old one must be gone before the new one is created.
         drop(provided_old_swapchain);
@@ -661,8 +669,14 @@ impl Surface for DxgiSurface {
         }
         let buffer_count = (config.maximum_frame_latency + 1).clamp(2, 16);
 
-        let swapchain =
-            self.create_dxgi_swapchain(config, interop, non_srgb_format, buffer_count, flags)?;
+        let swapchain = self.create_dxgi_swapchain(
+            config,
+            interop,
+            non_srgb_format,
+            buffer_count,
+            scaling,
+            flags,
+        )?;
 
         // Apply the color space unconditionally so reconfiguring away from HDR resets state.
         unsafe {
@@ -865,6 +879,7 @@ impl DxgiSurface {
         interop: &InteropDevice,
         non_srgb_format: DXGI_FORMAT,
         buffer_count: u32,
+        scaling: DXGI_SCALING,
         flags: DXGI_SWAP_CHAIN_FLAG,
     ) -> Result<IDXGISwapChain3, crate::SurfaceError> {
         let dxgi_instance = self.dxgi_instance();
@@ -873,6 +888,7 @@ impl DxgiSurface {
             config.extent,
             buffer_count,
             dxgi::conv::map_acomposite_alpha_mode(config.composite_alpha_mode),
+            scaling,
             flags,
         );
 

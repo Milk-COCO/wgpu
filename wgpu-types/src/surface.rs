@@ -139,6 +139,97 @@ pub enum CompositeAlphaMode {
     Inherit = 4,
 }
 
+/// How the presentation engine maps a swapchain image whose extent differs
+/// from the surface extent onto the surface.
+///
+/// Use this as part of a [`SurfaceConfiguration`] to control what happens when
+/// [`SurfaceConfiguration::width`] and [`SurfaceConfiguration::height`] do not
+/// match the size of the surface itself, which is common while a window is
+/// being resized or when the window's client area and the configured extent
+/// disagree.
+///
+/// The modes a surface can apply are listed in
+/// [`SurfaceCapabilities::scaling_modes`]; choosing an explicit mode that is not
+/// listed is a validation error, while [`Auto`](Self::Auto) is always accepted.
+/// That list is wgpu's best understanding of the
+/// platform rather than a guarantee, and may be empty, which means the platform
+/// cannot control scaling at all and whatever the compositor does applies. A
+/// mode that is listed but that the platform refuses anyway is also a
+/// validation error; only [`Auto`](Self::Auto) falls back silently.
+///
+/// # Historical behavior
+///
+/// wgpu used to leave this to each backend: D3D12 always stretched and Metal
+/// defaulted to stretching, while Vulkan's behavior was implementation-defined
+/// and some drivers switched to preserving the aspect ratio. [`Auto`](Self::Auto)
+/// resolves to a mode that restores stretching wherever the driver lets wgpu ask
+/// for it.
+#[repr(C)]
+#[derive(Debug, ConstDefault!, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum SurfaceScalingMode {
+    /// Chooses the first supported mode out of:
+    ///
+    /// 1. [`Stretch`](Self::Stretch)
+    /// 2. [`AspectRatio`](Self::AspectRatio)
+    /// 3. [`OneToOne`](Self::OneToOne)
+    ///
+    /// If the surface supports none of them (see
+    /// [`SurfaceCapabilities::scaling_modes`]), the platform default is used and
+    /// this value is left in place.
+    #[custom(default)]
+    Auto = 0,
+    /// The image is scaled to fill the surface, ignoring its aspect ratio.
+    ///
+    /// * **Maps to**: `DXGI_SCALING_STRETCH`, [`VK_SURFACE_PRESENT_SCALING_STRETCH_BIT_EXT`],
+    ///   `kCAGravityResize`.
+    ///
+    /// [`VK_SURFACE_PRESENT_SCALING_STRETCH_BIT_EXT`]: https://registry.khronos.org/vulkan/specs/latest/man/html/VkSurfacePresentScalingFlagBitsEXT.html
+    Stretch = 1,
+    /// The image is scaled to fit the surface while preserving its aspect
+    /// ratio, leaving unused areas of the surface uncovered ("letterbox" or
+    /// "pillarbox").
+    ///
+    /// The unused areas are centered where the platform allows wgpu to ask for
+    /// it; otherwise the platform's own placement applies.
+    ///
+    /// * **Maps to**: [`VK_SURFACE_PRESENT_SCALING_ASPECT_RATIO_BIT_EXT`],
+    ///   `kCAGravityResizeAspect`.
+    /// * **Not reported on**: D3D12 and the web.
+    ///   [`DXGI_SCALING_ASPECT_RATIO_STRETCH`] is documented to behave like
+    ///   `DXGI_SCALING_STRETCH` for Win32 window swap chains and composition
+    ///   swap chains reject it, so no D3D12 target can honor it. It may
+    ///   therefore be absent from [`SurfaceCapabilities::scaling_modes`] on
+    ///   Windows.
+    ///
+    /// [`VK_SURFACE_PRESENT_SCALING_ASPECT_RATIO_BIT_EXT`]: https://registry.khronos.org/vulkan/specs/latest/man/html/VkSurfacePresentScalingFlagBitsEXT.html
+    /// [`DXGI_SCALING_ASPECT_RATIO_STRETCH`]: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ne-dxgi1_2-dxgi_scaling
+    AspectRatio = 2,
+    /// The image is neither scaled nor resampled: one image pixel covers
+    /// exactly one surface pixel.
+    ///
+    /// Where the image lands in the surface is up to the platform: D3D12
+    /// aligns it to the top-left corner (the top-right for `WS_EX_LAYOUTRTL`
+    /// windows), Vulkan uses the native gravity, and Metal anchors it to the
+    /// visual top-left with a position-only `contentsGravity`.
+    ///
+    /// On Metal the mapping is relative to the layer's content pixels: the
+    /// layer's own `contentsScale` still decides how those pixels map to the
+    /// display.
+    ///
+    /// * **Maps to**: [`DXGI_SCALING_NONE`],
+    ///   [`VK_SURFACE_PRESENT_SCALING_ONE_TO_ONE_BIT_EXT`], and a position-only
+    ///   `kCAGravity*` constant.
+    /// * **Not reported on**: GLES and the web, or D3D12 composition targets, so
+    ///   it may be absent from [`SurfaceCapabilities::scaling_modes`].
+    ///
+    /// [`DXGI_SCALING_NONE`]: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ne-dxgi1_2-dxgi_scaling
+    ///
+    /// [`VK_SURFACE_PRESENT_SCALING_ONE_TO_ONE_BIT_EXT`]: https://registry.khronos.org/vulkan/specs/latest/man/html/VkSurfacePresentScalingFlagBitsEXT.html
+    OneToOne = 3,
+}
+
 /// The color space in which the presentation engine interprets the values
 /// written to a surface texture.
 ///
@@ -561,6 +652,34 @@ pub struct SurfaceCapabilities {
     ///
     /// Will return at least one element, [`CompositeAlphaMode::Opaque`] or [`CompositeAlphaMode::Inherit`].
     pub alpha_modes: Vec<CompositeAlphaMode>,
+    /// List of supported scaling modes to use with the given adapter.
+    ///
+    /// [`SurfaceScalingMode::Auto`] resolves to the first supported mode in the
+    /// fixed order [`Stretch`](SurfaceScalingMode::Stretch),
+    /// [`AspectRatio`](SurfaceScalingMode::AspectRatio),
+    /// [`OneToOne`](SurfaceScalingMode::OneToOne); the order of this list is not
+    /// significant.
+    ///
+    /// Each listed mode applies to every present mode in
+    /// [`present_modes`](Self::present_modes).
+    ///
+    /// The list is what wgpu expects the platform to accept, not a guarantee:
+    /// it reflects the backend's query where one exists (Vulkan, per present
+    /// mode, intersected across present modes) and the platform's documented
+    /// rules where it does not (D3D12, Metal, GLES and the web). A driver can
+    /// still reject a listed mode when the surface is configured; an explicit
+    /// mode then fails with a validation error, while
+    /// [`SurfaceScalingMode::Auto`] falls back to the platform default.
+    ///
+    /// May be empty, which means the platform does not let wgpu control how a
+    /// swapchain image is mapped onto a surface with a different extent (for
+    /// example GLES, the web, and Vulkan drivers without the surface
+    /// maintenance extensions). In that case
+    /// [`SurfaceScalingMode::Auto`] is accepted and the platform default
+    /// applies; any other mode is a validation error.
+    ///
+    /// [`SurfaceScalingMode::Auto`] itself is never listed.
+    pub scaling_modes: Vec<SurfaceScalingMode>,
     /// Bitflag of supported texture usages for the surface to use with the given adapter.
     ///
     /// The usage [`TextureUsages::RENDER_ATTACHMENT`] is guaranteed.
@@ -590,6 +709,7 @@ impl Default for SurfaceCapabilities {
             format_capabilities: Vec::new(),
             present_modes: Vec::new(),
             alpha_modes: vec![CompositeAlphaMode::Opaque],
+            scaling_modes: Vec::new(),
             usages: TextureUsages::RENDER_ATTACHMENT,
         }
     }
@@ -814,19 +934,25 @@ pub struct SurfaceConfiguration<V> {
     /// present in the format's
     /// [`color_spaces`](SurfaceFormatCapabilities::color_spaces) set.
     pub color_space: SurfaceColorSpace,
-    /// Width of the swap chain. Must be the same size as the surface, and nonzero.
+    /// Width of the swap chain. Must be nonzero.
     ///
     /// If this is not the same size as the underlying surface (e.g. if it is
-    /// set once, and the window is later resized), the behaviour is defined
-    /// but platform-specific, and may change in the future (currently macOS
-    /// scales the surface, other platforms may do something else).
+    /// set once, and the window is later resized), the mapping from the swap
+    /// chain image to the surface is governed by
+    /// [`scaling_mode`](Self::scaling_mode). Only the explicit modes listed in
+    /// [`SurfaceCapabilities::scaling_modes`] are available; `Auto` is always
+    /// accepted, and platforms that cannot control scaling are listed there as
+    /// an empty list.
     pub width: u32,
-    /// Height of the swap chain. Must be the same size as the surface, and nonzero.
+    /// Height of the swap chain. Must be nonzero.
     ///
     /// If this is not the same size as the underlying surface (e.g. if it is
-    /// set once, and the window is later resized), the behaviour is defined
-    /// but platform-specific, and may change in the future (currently macOS
-    /// scales the surface, other platforms may do something else).
+    /// set once, and the window is later resized), the mapping from the swap
+    /// chain image to the surface is governed by
+    /// [`scaling_mode`](Self::scaling_mode). Only the explicit modes listed in
+    /// [`SurfaceCapabilities::scaling_modes`] are available; `Auto` is always
+    /// accepted, and platforms that cannot control scaling are listed there as
+    /// an empty list.
     pub height: u32,
     /// Presentation mode of the swap chain. Fifo is the only mode guaranteed to be supported.
     /// `FifoRelaxed`, `Immediate`, and `Mailbox` will crash if unsupported, while `AutoVsync` and
@@ -870,6 +996,18 @@ pub struct SurfaceConfiguration<V> {
     pub desired_maximum_frame_latency: u32,
     /// Specifies how the alpha channel of the textures should be handled during compositing.
     pub alpha_mode: CompositeAlphaMode,
+    /// Specifies how a swap chain image is mapped onto the surface when
+    /// [`width`](Self::width) and [`height`](Self::height) do not match the
+    /// size of the surface.
+    ///
+    /// [`SurfaceScalingMode::Auto`] (the default) prefers
+    /// [`SurfaceScalingMode::Stretch`], falling back to the platform default on
+    /// platforms that cannot control scaling, and also when the platform refuses
+    /// the mode `Auto` resolved to. Any other value must be listed in
+    /// [`SurfaceCapabilities::scaling_modes`], and configuring fails with a
+    /// validation error if the platform refuses it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub scaling_mode: SurfaceScalingMode,
     /// Specifies what view formats will be allowed when calling `Texture::create_view` on
     /// the texture returned by `Surface::get_current_texture`.
     ///
@@ -900,6 +1038,7 @@ impl<V: Clone> SurfaceConfiguration<V> {
             present_mode: self.present_mode,
             desired_maximum_frame_latency: self.desired_maximum_frame_latency,
             alpha_mode: self.alpha_mode,
+            scaling_mode: self.scaling_mode,
             view_formats: fun(&self.view_formats),
         }
     }

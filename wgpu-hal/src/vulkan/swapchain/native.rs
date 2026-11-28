@@ -54,6 +54,82 @@ impl NativeSurface {
         self.raw
     }
 
+    /// Whether the instance extensions needed to query and set the present
+    /// scaling mode are enabled.
+    fn supports_surface_maintenance1(&self) -> bool {
+        self.instance
+            .extensions
+            .contains(&super::super::SURFACE_MAINTENANCE1_NAME)
+            || self
+                .instance
+                .extensions
+                .contains(&super::super::SURFACE_MAINTENANCE1_KHR_NAME)
+    }
+
+    /// Queries `VkSurfacePresentScalingCapabilitiesEXT` for this surface with
+    /// `present_mode`, or `None` if the query is unavailable or fails.
+    ///
+    /// The reported scaling modes are defined per present mode, so this is also
+    /// used when creating a swapchain to confirm the requested combination.
+    fn present_scaling_capabilities(
+        &self,
+        physical_device: vk::PhysicalDevice,
+        present_mode: vk::PresentModeKHR,
+    ) -> Option<vk::SurfacePresentScalingCapabilitiesEXT<'static>> {
+        if !self.supports_surface_maintenance1() {
+            return None;
+        }
+        let get_surface_capabilities = self.instance.get_surface_capabilities.as_ref()?;
+
+        let mut present_mode_info = vk::SurfacePresentModeEXT::default().present_mode(present_mode);
+        let surface_info = vk::PhysicalDeviceSurfaceInfo2KHR::default()
+            .surface(self.raw)
+            .push_next(&mut present_mode_info);
+        let mut scaling = vk::SurfacePresentScalingCapabilitiesEXT::default();
+        let mut caps2 = vk::SurfaceCapabilities2KHR::default().push_next(&mut scaling);
+
+        profiling::scope!("vkGetPhysicalDeviceSurfaceCapabilities2KHR");
+        match unsafe {
+            get_surface_capabilities.get_physical_device_surface_capabilities2(
+                physical_device,
+                &surface_info,
+                &mut caps2,
+            )
+        } {
+            Ok(()) => Some(scaling),
+            Err(e) => {
+                log::warn!("vkGetPhysicalDeviceSurfaceCapabilities2KHR failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// Returns the scaling modes supported for the listed `present_modes`.
+    ///
+    /// The result is the intersection of the per-present-mode queries, so it is
+    /// valid for any of them, but the swapchain can still be refused on the
+    /// scaled extent range.
+    fn surface_scaling_modes(
+        &self,
+        physical_device: vk::PhysicalDevice,
+        present_modes: &[vk::PresentModeKHR],
+    ) -> Vec<wgt::SurfaceScalingMode> {
+        let mut supported: Option<vk::PresentScalingFlagsEXT> = None;
+        for &present_mode in present_modes {
+            let Some(caps) = self.present_scaling_capabilities(physical_device, present_mode)
+            else {
+                return Vec::new();
+            };
+            supported = Some(match supported {
+                Some(accumulated) => accumulated & caps.supported_present_scaling,
+                None => caps.supported_present_scaling,
+            });
+        }
+        supported
+            .map(conv::map_vk_present_scaling)
+            .unwrap_or_default()
+    }
+
     /// # Safety
     ///
     /// See [`Surface::set_next_swapchain_create_chain()`](crate::vulkan::Surface::set_next_swapchain_create_chain).
@@ -186,10 +262,20 @@ impl Surface for NativeSurface {
             current_extent,
             usage: conv::map_vk_image_usage(caps.supported_usage_flags),
             present_modes: raw_present_modes
-                .into_iter()
+                .iter()
+                .copied()
                 .flat_map(conv::map_vk_present_mode)
                 .collect(),
             composite_alpha_modes: conv::map_vk_composite_alpha(caps.supported_composite_alpha),
+            // Only report modes the device half of the extension can apply.
+            // `create_swapchain` needs `swapchainMaintenance1`; a driver that
+            // has `surfaceMaintenance1` without it would otherwise pass
+            // `wgpu-core` validation and then silently use the platform default.
+            scaling_modes: if adapter.private_caps.swapchain_maintenance1 {
+                self.surface_scaling_modes(adapter.raw, &raw_present_modes)
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -200,6 +286,10 @@ impl Surface for NativeSurface {
         provided_old_swapchain: Option<Box<dyn Swapchain>>,
     ) -> Result<Box<dyn Swapchain>, crate::SurfaceError> {
         profiling::scope!("Device::create_swapchain");
+        // Consume the caller's chain up front: the configuration that takes it
+        // must drop it even when it fails before creating a swapchain, since the
+        // caller may free the chain once this call returns.
+        let create_chain = self.next_swapchain_create_chain.lock().take();
         let functor = khr::swapchain::Device::new(&self.instance.raw, &device.shared.raw);
 
         let old_swapchain = provided_old_swapchain
@@ -247,7 +337,62 @@ impl Surface for NativeSurface {
             info = info.push_next(&mut format_list_info);
         }
 
-        let create_chain = self.next_swapchain_create_chain.lock().take();
+        // `VkSwapchainPresentScalingCreateInfoEXT` only applies when the
+        // requested scaling mode is legal for this surface *and* present mode
+        // (VUID-VkSwapchainPresentScalingCreateInfoKHR-scalingBehavior-07770),
+        // and the image extent is within the scaled extent range
+        // (VUID-VkSwapchainCreateInfoKHR-pNext-07782). An explicit mode that
+        // fails either check is reported; only `Auto` leaves the structure out
+        // and lets the platform default apply.
+        let mut scaling_info = vk::SwapchainPresentScalingCreateInfoEXT::default();
+        let mut use_scaling_info = false;
+        if let Some(scaling) = conv::map_surface_scaling_mode(config.scaling_mode) {
+            let caps = if device.shared.private_caps.swapchain_maintenance1 {
+                self.present_scaling_capabilities(
+                    device.shared.physical_device,
+                    conv::map_present_mode(config.present_mode),
+                )
+            } else {
+                None
+            };
+            let supported = caps.is_some_and(|caps| {
+                caps.supported_present_scaling.contains(scaling)
+                    && extent_within_scaled_range(caps, config.extent)
+            });
+            if supported {
+                scaling_info = scaling_info.scaling_behavior(scaling);
+                // `DXGI_SCALING_ASPECT_RATIO_STRETCH` and `kCAGravityResizeAspect`
+                // center the image, so ask Vulkan for the same instead of the
+                // platform's native gravity. If it isn't available, gravity
+                // stays `0` (VUID-VkSwapchainPresentScalingCreateInfoKHR-presentGravityX-07765
+                // requires both axes to be zero or both non-zero).
+                let centered = vk::PresentGravityFlagsEXT::CENTERED;
+                if scaling == vk::PresentScalingFlagsEXT::ASPECT_RATIO_STRETCH
+                    && caps.is_some_and(|caps| {
+                        caps.supported_present_gravity_x.contains(centered)
+                            && caps.supported_present_gravity_y.contains(centered)
+                    })
+                {
+                    scaling_info = scaling_info
+                        .present_gravity_x(centered)
+                        .present_gravity_y(centered);
+                }
+                use_scaling_info = true;
+            } else {
+                // `Auto` never reaches this block, and `wgpu-core` retries it
+                // with the platform default when this mode is refused, so this
+                // is only a diagnostic for the explicit-mode error.
+                log::debug!(
+                    "this surface does not support present scaling {:?}",
+                    config.scaling_mode
+                );
+                return Err(crate::SurfaceError::UnsupportedScalingMode);
+            }
+        }
+        if use_scaling_info {
+            info = info.push_next(&mut scaling_info);
+        }
+
         if let Some(chain) = create_chain {
             // SAFETY: The contract on `Surface::set_next_swapchain_create_chain()` keeps
             // the chain valid and unaliased until this swapchain creation returns.
@@ -337,6 +482,23 @@ impl Surface for NativeSurface {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// Whether `extent` is within the range of scaled image extents a surface
+/// supports for the requested present scaling mode.
+///
+/// `(0xFFFFFFFF, 0xFFFFFFFF)` is the spec's "the surface size follows the
+/// swapchain extent" value, so that end of the range does not constrain the
+/// extent.
+fn extent_within_scaled_range(
+    caps: vk::SurfacePresentScalingCapabilitiesEXT<'_>,
+    extent: wgt::Extent3d,
+) -> bool {
+    let unbounded = |e: vk::Extent2D| e.width == u32::MAX && e.height == u32::MAX;
+    let min = caps.min_scaled_image_extent;
+    let max = caps.max_scaled_image_extent;
+    (unbounded(min) || (min.width <= extent.width && min.height <= extent.height))
+        && (unbounded(max) || (extent.width <= max.width && extent.height <= max.height))
 }
 
 pub(crate) struct NativeSwapchain {
@@ -1005,5 +1167,66 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
         self.present_semaphores_guard
             .get_submit_signal_semaphore(device)
             .map(SemaphoreType::Binary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(min: (u32, u32), max: (u32, u32)) -> vk::SurfacePresentScalingCapabilitiesEXT<'static> {
+        vk::SurfacePresentScalingCapabilitiesEXT {
+            min_scaled_image_extent: vk::Extent2D {
+                width: min.0,
+                height: min.1,
+            },
+            max_scaled_image_extent: vk::Extent2D {
+                width: max.0,
+                height: max.1,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn extent(width: u32, height: u32) -> wgt::Extent3d {
+        wgt::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        }
+    }
+
+    #[test]
+    fn unbounded_scaled_range_accepts_every_extent() {
+        let unbounded = (u32::MAX, u32::MAX);
+        let caps = caps(unbounded, unbounded);
+        assert!(extent_within_scaled_range(caps, extent(1, 1)));
+        assert!(extent_within_scaled_range(caps, extent(800, 600)));
+        assert!(extent_within_scaled_range(
+            caps,
+            extent(u32::MAX - 1, u32::MAX - 1)
+        ));
+    }
+
+    #[test]
+    fn unbounded_min_keeps_the_max_bound() {
+        let caps = caps((u32::MAX, u32::MAX), (800, 600));
+        assert!(extent_within_scaled_range(caps, extent(800, 600)));
+        assert!(!extent_within_scaled_range(caps, extent(801, 600)));
+    }
+
+    #[test]
+    fn unbounded_max_keeps_the_min_bound() {
+        let caps = caps((100, 100), (u32::MAX, u32::MAX));
+        assert!(extent_within_scaled_range(caps, extent(100, 100)));
+        assert!(!extent_within_scaled_range(caps, extent(99, 100)));
+    }
+
+    #[test]
+    fn bounded_scaled_range_respects_both_bounds() {
+        let caps = caps((100, 50), (800, 600));
+        assert!(extent_within_scaled_range(caps, extent(400, 300)));
+        assert!(!extent_within_scaled_range(caps, extent(99, 300)));
+        assert!(!extent_within_scaled_range(caps, extent(400, 601)));
     }
 }

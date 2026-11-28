@@ -1,6 +1,8 @@
 //! Backend-agnostic DXGI flip-model swapchain helpers, shared by the DX12 backend and the
 //! Windows Vulkan backend's DXGI interop swapchain.
 
+use alloc::vec::Vec;
+
 use wgpu_sync::Mutex;
 use windows::Win32::{Foundation, Graphics::Dxgi, System::Threading, UI::WindowsAndMessaging};
 
@@ -62,6 +64,7 @@ pub(crate) fn swap_chain_descriptor(
     size: wgt::Extent3d,
     buffer_count: u32,
     alpha_mode: Dxgi::Common::DXGI_ALPHA_MODE,
+    scaling: Dxgi::DXGI_SCALING,
     flags: Dxgi::DXGI_SWAP_CHAIN_FLAG,
 ) -> Dxgi::DXGI_SWAP_CHAIN_DESC1 {
     Dxgi::DXGI_SWAP_CHAIN_DESC1 {
@@ -76,9 +79,79 @@ pub(crate) fn swap_chain_descriptor(
         },
         BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: buffer_count,
-        Scaling: Dxgi::DXGI_SCALING_STRETCH,
+        Scaling: scaling,
         SwapEffect: Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD,
         Flags: flags.0 as u32,
+    }
+}
+
+/// How `target` maps the swapchain image onto a surface of a different extent.
+///
+/// Composition swap chains only accept `DXGI_SCALING_STRETCH`
+/// ([`CreateSwapChainForComposition`]), and `DXGI_SCALING_ASPECT_RATIO_STRETCH`
+/// is documented to behave like `DXGI_SCALING_STRETCH` for Win32 window swap
+/// chains ([`DXGI_SCALING`]), so only `OneToOne` can differ from stretching.
+///
+/// [`DXGI_SCALING`]'s remarks also list `CreateSwapChainForComposition` as
+/// accepting `DXGI_SCALING_NONE`, but that function's own page requires
+/// `DXGI_SCALING_STRETCH`; this follows the function page.
+///
+/// [`DXGI_SCALING`]: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ne-dxgi1_2-dxgi_scaling
+/// [`CreateSwapChainForComposition`]: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforcomposition
+pub(crate) fn scaling_modes(target: &SurfaceTarget) -> Vec<wgt::SurfaceScalingMode> {
+    let composition = match target {
+        SurfaceTarget::WndHandle(_) => false,
+        SurfaceTarget::VisualFromWndHandle { .. } => true,
+        #[cfg(dx12)]
+        SurfaceTarget::Visual(_)
+        | SurfaceTarget::SurfaceHandle(_)
+        | SurfaceTarget::SwapChainPanel(_) => true,
+    };
+    if composition {
+        vec![wgt::SurfaceScalingMode::Stretch]
+    } else {
+        vec![
+            wgt::SurfaceScalingMode::Stretch,
+            wgt::SurfaceScalingMode::OneToOne,
+        ]
+    }
+}
+
+/// The `DXGI_SCALING` value that honors `mode` on `target`, or `None` if the
+/// mode cannot be honored there.
+///
+/// `Auto` and `Stretch` are always available; `AspectRatio` is not expressible
+/// on DXGI, and `OneToOne` is only available for window swap chains, as
+/// documented on [`DXGI_SCALING`] and [`CreateSwapChainForComposition`].
+///
+/// [`DXGI_SCALING`]: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ne-dxgi1_2-dxgi_scaling
+/// [`CreateSwapChainForComposition`]: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforcomposition
+pub(crate) fn map_requested_scaling(
+    mode: wgt::SurfaceScalingMode,
+    target: &SurfaceTarget,
+) -> Option<Dxgi::DXGI_SCALING> {
+    let composition = match target {
+        SurfaceTarget::WndHandle(_) => false,
+        SurfaceTarget::VisualFromWndHandle { .. } => true,
+        #[cfg(dx12)]
+        SurfaceTarget::Visual(_)
+        | SurfaceTarget::SurfaceHandle(_)
+        | SurfaceTarget::SwapChainPanel(_) => true,
+    };
+    scaling_for_target(mode, composition)
+}
+
+fn scaling_for_target(
+    mode: wgt::SurfaceScalingMode,
+    composition: bool,
+) -> Option<Dxgi::DXGI_SCALING> {
+    match mode {
+        wgt::SurfaceScalingMode::Auto | wgt::SurfaceScalingMode::Stretch => {
+            Some(Dxgi::DXGI_SCALING_STRETCH)
+        }
+        wgt::SurfaceScalingMode::AspectRatio => None,
+        wgt::SurfaceScalingMode::OneToOne if !composition => Some(Dxgi::DXGI_SCALING_NONE),
+        wgt::SurfaceScalingMode::OneToOne => None,
     }
 }
 
@@ -212,6 +285,7 @@ pub(crate) fn surface_capabilities(
             | wgt::TextureUses::COPY_DST,
         present_modes,
         composite_alpha_modes,
+        scaling_modes: scaling_modes(target),
     }
 }
 
@@ -237,5 +311,41 @@ fn surface_extent(target: &SurfaceTarget) -> Option<wgt::Extent3d> {
     } else {
         log::warn!("Unable to get the window client rect");
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mapped(mode: wgt::SurfaceScalingMode, composition: bool) -> Option<i32> {
+        scaling_for_target(mode, composition).map(|scaling| scaling.0)
+    }
+
+    #[test]
+    fn window_targets_can_use_one_to_one() {
+        assert_eq!(
+            mapped(wgt::SurfaceScalingMode::Auto, false),
+            Some(Dxgi::DXGI_SCALING_STRETCH.0)
+        );
+        assert_eq!(
+            mapped(wgt::SurfaceScalingMode::Stretch, false),
+            Some(Dxgi::DXGI_SCALING_STRETCH.0)
+        );
+        assert_eq!(
+            mapped(wgt::SurfaceScalingMode::OneToOne, false),
+            Some(Dxgi::DXGI_SCALING_NONE.0)
+        );
+        assert_eq!(mapped(wgt::SurfaceScalingMode::AspectRatio, false), None);
+    }
+
+    #[test]
+    fn composition_targets_only_stretch() {
+        assert_eq!(
+            mapped(wgt::SurfaceScalingMode::Stretch, true),
+            Some(Dxgi::DXGI_SCALING_STRETCH.0)
+        );
+        assert_eq!(mapped(wgt::SurfaceScalingMode::OneToOne, true), None);
+        assert_eq!(mapped(wgt::SurfaceScalingMode::AspectRatio, true), None);
     }
 }

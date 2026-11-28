@@ -310,6 +310,11 @@ struct SwapChain {
     format: wgt::TextureFormat,
     size: wgt::Extent3d,
     restart_pending: bool,
+    /// The scaling behavior the swap chain was created with.
+    ///
+    /// DXGI does not let `ResizeBuffers` change this, so `configure` has to
+    /// recreate the swap chain when it differs.
+    scaling: Dxgi::DXGI_SCALING,
 }
 
 pub struct Surface {
@@ -1155,7 +1160,37 @@ impl crate::Surface for Surface {
 
         // A newly-created waitable object can be awaited `maximum_frame_latency` times before stall.
         let pending_present_count = config.maximum_frame_latency as usize;
-        let swap_chain = match self.swap_chain.write().take() {
+
+        let wanted_scaling = match auxil::dxgi::swapchain::map_requested_scaling(
+            config.scaling_mode,
+            &self.target,
+        ) {
+            Some(scaling) => scaling,
+            None => {
+                log::error!(
+                    "surface scaling {:?} is not available on this surface",
+                    config.scaling_mode
+                );
+                return Err(crate::SurfaceError::UnsupportedScalingMode);
+            }
+        };
+        // What the swap chain actually ends up with, which differs from
+        // `wanted_scaling` if DXGI rejected it and creation was retried.
+        let mut effective_scaling = wanted_scaling;
+
+        let mut existing_swap_chain = self.swap_chain.write().take();
+        // `ResizeBuffers` cannot change the scaling behavior, so a requested
+        // change requires creating a new swap chain.
+        if existing_swap_chain
+            .as_ref()
+            .is_some_and(|sc| sc.scaling != wanted_scaling)
+        {
+            if let Some(sc) = existing_swap_chain.take() {
+                let _ = unsafe { sc.release_resources() };
+            }
+        }
+
+        let swap_chain = match existing_swap_chain {
             //Note: this path doesn't properly re-initialize all of the things
             Some(sc) => {
                 let raw = unsafe { sc.release_resources() };
@@ -1175,60 +1210,97 @@ impl crate::Surface for Surface {
                 raw
             }
             None => {
-                let desc = auxil::dxgi::swapchain::swap_chain_descriptor(
-                    non_srgb_format,
-                    config.extent,
-                    swap_chain_buffer,
-                    auxil::dxgi::conv::map_acomposite_alpha_mode(config.composite_alpha_mode),
-                    flags,
-                );
-                let swap_chain1 = match self.target {
-                    SurfaceTarget::Visual(_)
-                    | SurfaceTarget::VisualFromWndHandle { .. }
-                    | SurfaceTarget::SwapChainPanel(_) => {
-                        profiling::scope!("IDXGIFactory2::CreateSwapChainForComposition");
-                        unsafe {
-                            self.factory.CreateSwapChainForComposition(
-                                &device.present_queue,
-                                &desc,
-                                None,
-                            )
-                        }
-                    }
-                    SurfaceTarget::SurfaceHandle(handle) => {
-                        profiling::scope!(
-                            "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
-                        );
-                        unsafe {
-                            self.factory_media
-                                .as_ref()
-                                .ok_or(crate::SurfaceError::Other("IDXGIFactoryMedia not found"))?
-                                .CreateSwapChainForCompositionSurfaceHandle(
+                let mut scaling = wanted_scaling;
+                let swap_chain1 = loop {
+                    let desc = auxil::dxgi::swapchain::swap_chain_descriptor(
+                        non_srgb_format,
+                        config.extent,
+                        swap_chain_buffer,
+                        auxil::dxgi::conv::map_acomposite_alpha_mode(config.composite_alpha_mode),
+                        scaling,
+                        flags,
+                    );
+                    let result = match self.target {
+                        SurfaceTarget::Visual(_)
+                        | SurfaceTarget::VisualFromWndHandle { .. }
+                        | SurfaceTarget::SwapChainPanel(_) => {
+                            profiling::scope!("IDXGIFactory2::CreateSwapChainForComposition");
+                            unsafe {
+                                self.factory.CreateSwapChainForComposition(
                                     &device.present_queue,
-                                    Some(handle),
                                     &desc,
                                     None,
                                 )
+                            }
                         }
-                    }
-                    SurfaceTarget::WndHandle(hwnd) => {
-                        profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
-                        unsafe {
-                            self.factory.CreateSwapChainForHwnd(
-                                &device.present_queue,
-                                hwnd,
-                                &desc,
-                                None,
-                                None,
-                            )
+                        SurfaceTarget::SurfaceHandle(handle) => {
+                            profiling::scope!(
+                                "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
+                            );
+                            unsafe {
+                                self.factory_media
+                                    .as_ref()
+                                    .ok_or(crate::SurfaceError::Other(
+                                        "IDXGIFactoryMedia not found",
+                                    ))?
+                                    .CreateSwapChainForCompositionSurfaceHandle(
+                                        &device.present_queue,
+                                        Some(handle),
+                                        &desc,
+                                        None,
+                                    )
+                            }
+                        }
+                        SurfaceTarget::WndHandle(hwnd) => {
+                            profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
+                            unsafe {
+                                self.factory.CreateSwapChainForHwnd(
+                                    &device.present_queue,
+                                    hwnd,
+                                    &desc,
+                                    None,
+                                    None,
+                                )
+                            }
+                        }
+                    };
+
+                    match result {
+                        Ok(swap_chain) => {
+                            effective_scaling = scaling;
+                            break swap_chain;
+                        }
+                        // Retry with stretching: whether this succeeds tells us
+                        // whether the scaling value was the reason the creation
+                        // failed, which is what the explicit-mode check below
+                        // reports on.
+                        Err(err) if scaling != Dxgi::DXGI_SCALING_STRETCH => {
+                            log::warn!(
+                                "swapchain creation with {scaling:?} failed ({err}), \
+                                 retrying with DXGI_SCALING_STRETCH to check whether the \
+                                 scaling mode was rejected"
+                            );
+                            scaling = Dxgi::DXGI_SCALING_STRETCH;
+                        }
+                        Err(err) => {
+                            log::error!("SwapChain creation error: {err}");
+                            return Err(crate::SurfaceError::Other("swapchain creation"));
                         }
                     }
                 };
 
-                let swap_chain1 = swap_chain1.map_err(|err| {
-                    log::error!("SwapChain creation error: {err}");
-                    crate::SurfaceError::Other("swapchain creation")
-                })?;
+                // Reaching here with a different value than requested means DXGI
+                // rejected the requested scaling and the retry above succeeded.
+                // `Auto` may fall back; an explicit mode must not be replaced.
+                if effective_scaling != wanted_scaling
+                    && config.scaling_mode != wgt::SurfaceScalingMode::Auto
+                {
+                    log::error!(
+                        "this surface does not support scaling mode {:?}",
+                        config.scaling_mode
+                    );
+                    return Err(crate::SurfaceError::UnsupportedScalingMode);
+                }
 
                 match &self.target {
                     SurfaceTarget::WndHandle(_) | SurfaceTarget::SurfaceHandle(_) => {}
@@ -1348,6 +1420,7 @@ impl crate::Surface for Surface {
             format: config.format,
             size: config.extent,
             restart_pending: true,
+            scaling: effective_scaling,
         });
 
         Ok(())
