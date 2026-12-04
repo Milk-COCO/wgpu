@@ -286,6 +286,7 @@ pub(crate) fn surface_capabilities(
         present_modes,
         composite_alpha_modes,
         scaling_modes: scaling_modes(target),
+        auto_keeps_placement: false,
     }
 }
 

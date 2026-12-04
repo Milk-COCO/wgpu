@@ -589,6 +589,9 @@ impl crate::Adapter for super::Adapter {
                 wgt::SurfaceScalingMode::AspectRatio,
                 wgt::SurfaceScalingMode::OneToOne,
             ],
+            // `Auto` keeps the layer's `contentsGravity`: the application may
+            // have set it.
+            auto_keeps_placement: true,
 
             current_extent: Some(surface.dimensions()),
             usage: wgt::TextureUses::COLOR_TARGET

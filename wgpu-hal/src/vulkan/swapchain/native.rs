@@ -276,6 +276,7 @@ impl Surface for NativeSurface {
             } else {
                 Vec::new()
             },
+            auto_keeps_placement: false,
         })
     }
 

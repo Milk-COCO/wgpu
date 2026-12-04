@@ -2360,8 +2360,9 @@ pub struct SurfaceCapabilities {
     /// List of supported scaling modes.
     ///
     /// `wgt::SurfaceScalingMode::Auto` resolves to the first supported mode in
-    /// the fixed order `Stretch`, `AspectRatio`, `OneToOne`; the order of this
-    /// list is not significant.
+    /// the fixed order `Stretch`, `AspectRatio`, `OneToOne`, unless
+    /// [`Self::auto_keeps_placement`] is set; the order of this list is not
+    /// significant.
     ///
     /// Backends that cannot query this should report what the platform
     /// documents; a mode listed here may still be rejected when the swapchain is
@@ -2373,6 +2374,14 @@ pub struct SurfaceCapabilities {
     /// image is mapped onto a surface of a different extent and will use the
     /// platform default. `Auto` is never listed.
     pub scaling_modes: Vec<wgt::SurfaceScalingMode>,
+
+    /// Whether `wgt::SurfaceScalingMode::Auto` keeps the placement the surface
+    /// already has instead of resolving to the first supported mode. The
+    /// application may have chosen that placement; only an explicit mode
+    /// changes it.
+    ///
+    /// On Metal the placement is the layer's `contentsGravity`.
+    pub auto_keeps_placement: bool,
 }
 
 impl SurfaceCapabilities {
@@ -2930,7 +2939,8 @@ pub struct SurfaceConfiguration {
     /// How a swapchain image is mapped onto a surface of a different extent.
     ///
     /// `wgpu-core` resolves `Auto` to one of
-    /// `SurfaceCapabilities::scaling_modes` before configuring the surface. A
+    /// `SurfaceCapabilities::scaling_modes` before configuring the surface,
+    /// except where `SurfaceCapabilities::auto_keeps_placement` is set. A
     /// backend can also receive `Auto` after `wgpu-core` retries with the
     /// platform default when it refused the resolved mode, and it can receive
     /// `Auto` even when `scaling_modes` is non-empty.

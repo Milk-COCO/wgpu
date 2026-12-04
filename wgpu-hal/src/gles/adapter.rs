@@ -1423,6 +1423,7 @@ impl crate::Adapter for super::Adapter {
                 // Scaling is up to the window system / compositor, which the
                 // GLES backend does not control.
                 scaling_modes: Vec::new(),
+                auto_keeps_placement: false,
                 maximum_frame_latency: 2..=2, //TODO, unused currently
                 current_extent: None,
                 usage: wgt::TextureUses::COLOR_TARGET,

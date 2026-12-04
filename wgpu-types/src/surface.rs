@@ -163,7 +163,8 @@ pub enum CompositeAlphaMode {
 /// defaulted to stretching, while Vulkan's behavior was implementation-defined
 /// and some drivers switched to preserving the aspect ratio. [`Auto`](Self::Auto)
 /// resolves to a mode that restores stretching wherever the driver lets wgpu ask
-/// for it.
+/// for it. On Metal, where a layer stretches by default, it leaves the layer's
+/// `contentsGravity` untouched instead.
 #[repr(C)]
 #[derive(Debug, ConstDefault!, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -178,6 +179,9 @@ pub enum SurfaceScalingMode {
     /// If the surface supports none of them (see
     /// [`SurfaceCapabilities::scaling_modes`]), the platform default is used and
     /// this value is left in place.
+    ///
+    /// On Metal, `Auto` leaves the layer's `contentsGravity` unchanged, so a
+    /// placement the application set is kept; an explicit mode sets it.
     #[custom(default)]
     Auto = 0,
     /// The image is scaled to fill the surface, ignoring its aspect ratio.
@@ -1003,7 +1007,9 @@ pub struct SurfaceConfiguration<V> {
     /// [`SurfaceScalingMode::Auto`] (the default) prefers
     /// [`SurfaceScalingMode::Stretch`], falling back to the platform default on
     /// platforms that cannot control scaling, and also when the platform refuses
-    /// the mode `Auto` resolved to. Any other value must be listed in
+    /// the mode `Auto` resolved to. On Metal it keeps the layer's
+    /// `contentsGravity` as it is instead, and an explicit mode sets it. Any
+    /// other value must be listed in
     /// [`SurfaceCapabilities::scaling_modes`], and configuring fails with a
     /// validation error if the platform refuses it.
     #[cfg_attr(feature = "serde", serde(default))]

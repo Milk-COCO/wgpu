@@ -346,29 +346,33 @@ impl crate::Surface for super::Surface {
         // default, stretches; `kCAGravityResizeAspect` preserves the aspect
         // ratio; a position-only gravity leaves the drawable at its intrinsic
         // size. `kCAGravityResizeAspectFill` is not used because it fills the
-        // bounds by cropping the image.
+        // bounds by cropping the image. `Auto` keeps the layer's gravity: the
+        // application may have set it.
         // https://developer.apple.com/documentation/quartzcore/calayer/contentsgravity
         let gravity = match config.scaling_mode {
+            wgt::SurfaceScalingMode::Auto => None,
             wgt::SurfaceScalingMode::AspectRatio => {
                 // SAFETY: `kCAGravity*` are immutable Core Animation constants.
-                unsafe { objc2_quartz_core::kCAGravityResizeAspect }
+                Some(unsafe { objc2_quartz_core::kCAGravityResizeAspect })
             }
-            wgt::SurfaceScalingMode::Auto | wgt::SurfaceScalingMode::Stretch => {
+            wgt::SurfaceScalingMode::Stretch => {
                 // SAFETY: as above.
-                unsafe { objc2_quartz_core::kCAGravityResize }
+                Some(unsafe { objc2_quartz_core::kCAGravityResize })
             }
             wgt::SurfaceScalingMode::OneToOne => {
                 // Position-only gravity: the drawable keeps its intrinsic size.
                 // `contentsAreFlipped` tells us which corner is the visual top-left.
                 // SAFETY: as above.
-                if render_layer.contentsAreFlipped() {
+                Some(if render_layer.contentsAreFlipped() {
                     unsafe { objc2_quartz_core::kCAGravityBottomLeft }
                 } else {
                     unsafe { objc2_quartz_core::kCAGravityTopLeft }
-                }
+                })
             }
         };
-        render_layer.setContentsGravity(gravity);
+        if let Some(gravity) = gravity {
+            render_layer.setContentsGravity(gravity);
+        }
 
         // this gets ignored on iOS for certain OS/device combinations (iphone5s iOS 10.3)
         render_layer.setMaximumDrawableCount(config.maximum_frame_latency as usize + 1);

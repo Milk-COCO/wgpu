@@ -172,7 +172,10 @@ pub(crate) fn validate_surface_configuration(
         );
         config.composite_alpha_mode = new_alpha_mode;
     }
-    if !caps.scaling_modes.contains(&config.scaling_mode) {
+    if config.scaling_mode == wgt::SurfaceScalingMode::Auto && caps.auto_keeps_placement {
+        // The surface keeps the placement the application may have chosen.
+        api_log!("Scaling mode Auto keeps the surface's own placement");
+    } else if !caps.scaling_modes.contains(&config.scaling_mode) {
         // Automatic scaling mode checks.
         let fallbacks: &[_] = match config.scaling_mode {
             wgt::SurfaceScalingMode::Auto => &[
@@ -231,6 +234,7 @@ mod surface_configuration_tests {
             present_modes: vec![wgt::PresentMode::Fifo],
             composite_alpha_modes: vec![wgt::CompositeAlphaMode::Opaque],
             scaling_modes: vec![wgt::SurfaceScalingMode::Stretch],
+            auto_keeps_placement: false,
         }
     }
 
@@ -487,6 +491,44 @@ mod surface_configuration_tests {
         );
         validate_surface_configuration(&mut config, &caps, 4096).unwrap();
         assert_eq!(config.scaling_mode, wgt::SurfaceScalingMode::OneToOne);
+    }
+
+    /// A surface that keeps its own placement under `Auto` stays on `Auto`; a
+    /// listed mode is configured as asked, and an unlisted one fails.
+    #[test]
+    fn auto_scaling_keeps_the_placement_where_the_surface_does() {
+        use wgt::SurfaceScalingMode::{AspectRatio, Auto, OneToOne, Stretch};
+
+        let mut caps = caps(vec![format_caps(
+            wgt::TextureFormat::Bgra8UnormSrgb,
+            wgt::SurfaceColorSpaces::SRGB,
+        )]);
+        caps.scaling_modes = vec![Stretch, AspectRatio];
+        caps.auto_keeps_placement = true;
+
+        for mode in [Auto, Stretch, AspectRatio] {
+            let mut config = config(
+                wgt::TextureFormat::Bgra8UnormSrgb,
+                wgt::SurfaceColorSpace::Auto,
+            );
+            config.scaling_mode = mode;
+            validate_surface_configuration(&mut config, &caps, 4096).unwrap();
+            assert_eq!(config.scaling_mode, mode);
+        }
+
+        let mut config = config(
+            wgt::TextureFormat::Bgra8UnormSrgb,
+            wgt::SurfaceColorSpace::Auto,
+        );
+        config.scaling_mode = OneToOne;
+        let err = validate_surface_configuration(&mut config, &caps, 4096).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigureSurfaceError::UnsupportedScalingMode {
+                requested: OneToOne,
+                ..
+            }
+        ));
     }
 
     /// An empty `scaling_modes` list means the backend cannot control scaling:
