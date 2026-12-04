@@ -377,6 +377,12 @@ impl Surface {
     /// discarded unread. Every configuration creates a new swapchain, so you must set
     /// the chain again before each configuration, including on resize.
     ///
+    /// A `VkSwapchainPresentScalingCreateInfoEXT` in the chain takes precedence
+    /// over [`crate::SurfaceConfiguration::scaling_mode`], including a mode
+    /// resolved from `Auto`: the configuration does not add its own scaling
+    /// structure, so present gravities that `SurfaceScalingMode` cannot express
+    /// stay in effect.
+    ///
     /// # Safety
     ///
     /// - `chain` must point to a valid `pNext` chain of structs that can extend

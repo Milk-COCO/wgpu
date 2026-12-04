@@ -2934,6 +2934,10 @@ pub struct SurfaceConfiguration {
     /// backend can also receive `Auto` after `wgpu-core` retries with the
     /// platform default when it refused the resolved mode, and it can receive
     /// `Auto` even when `scaling_modes` is non-empty.
+    ///
+    /// On Vulkan, a `VkSwapchainPresentScalingCreateInfoEXT` in the chain set
+    /// through `set_next_swapchain_create_chain` takes precedence over this
+    /// mode, including a mode resolved from `Auto`.
     pub scaling_mode: wgt::SurfaceScalingMode,
     /// Format of the surface textures.
     pub format: wgt::TextureFormat,

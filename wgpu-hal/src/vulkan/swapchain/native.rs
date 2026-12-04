@@ -347,7 +347,8 @@ impl Surface for NativeSurface {
         let mut scaling_info = vk::SwapchainPresentScalingCreateInfoEXT::default();
         let mut use_scaling_info = false;
         // A caller-provided scaling structure takes precedence over the
-        // configured mode: a second structure of the same type is invalid.
+        // configured mode, including a mode resolved from `Auto`: a second
+        // structure of the same type is invalid.
         let caller_scaling = create_chain.as_ref().is_some_and(|chain| {
             // SAFETY: The chain is valid until this swapchain creation returns.
             unsafe { chain.contains(vk::StructureType::SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT) }
