@@ -346,47 +346,60 @@ impl Surface for NativeSurface {
         // and lets the platform default apply.
         let mut scaling_info = vk::SwapchainPresentScalingCreateInfoEXT::default();
         let mut use_scaling_info = false;
+        // A caller-provided scaling structure takes precedence over the
+        // configured mode: a second structure of the same type is invalid.
+        let caller_scaling = create_chain.as_ref().is_some_and(|chain| {
+            // SAFETY: The chain is valid until this swapchain creation returns.
+            unsafe { chain.contains(vk::StructureType::SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT) }
+        });
         if let Some(scaling) = conv::map_surface_scaling_mode(config.scaling_mode) {
-            let caps = if device.shared.private_caps.swapchain_maintenance1 {
-                self.present_scaling_capabilities(
-                    device.shared.physical_device,
-                    conv::map_present_mode(config.present_mode),
-                )
-            } else {
-                None
-            };
-            let supported = caps.is_some_and(|caps| {
-                caps.supported_present_scaling.contains(scaling)
-                    && extent_within_scaled_range(caps, config.extent)
-            });
-            if supported {
-                scaling_info = scaling_info.scaling_behavior(scaling);
-                // `DXGI_SCALING_ASPECT_RATIO_STRETCH` and `kCAGravityResizeAspect`
-                // center the image, so ask Vulkan for the same instead of the
-                // platform's native gravity. If it isn't available, gravity
-                // stays `0` (VUID-VkSwapchainPresentScalingCreateInfoKHR-presentGravityX-07765
-                // requires both axes to be zero or both non-zero).
-                let centered = vk::PresentGravityFlagsEXT::CENTERED;
-                if scaling == vk::PresentScalingFlagsEXT::ASPECT_RATIO_STRETCH
-                    && caps.is_some_and(|caps| {
-                        caps.supported_present_gravity_x.contains(centered)
-                            && caps.supported_present_gravity_y.contains(centered)
-                    })
-                {
-                    scaling_info = scaling_info
-                        .present_gravity_x(centered)
-                        .present_gravity_y(centered);
-                }
-                use_scaling_info = true;
-            } else {
-                // `Auto` never reaches this block, and `wgpu-core` retries it
-                // with the platform default when this mode is refused, so this
-                // is only a diagnostic for the explicit-mode error.
+            if caller_scaling {
                 log::debug!(
-                    "this surface does not support present scaling {:?}",
-                    config.scaling_mode
+                    "the caller-provided swapchain chain already contains a \
+                     present-scaling structure; not adding one"
                 );
-                return Err(crate::SurfaceError::UnsupportedScalingMode);
+            } else {
+                let caps = if device.shared.private_caps.swapchain_maintenance1 {
+                    self.present_scaling_capabilities(
+                        device.shared.physical_device,
+                        conv::map_present_mode(config.present_mode),
+                    )
+                } else {
+                    None
+                };
+                let supported = caps.is_some_and(|caps| {
+                    caps.supported_present_scaling.contains(scaling)
+                        && extent_within_scaled_range(caps, config.extent)
+                });
+                if supported {
+                    scaling_info = scaling_info.scaling_behavior(scaling);
+                    // `DXGI_SCALING_ASPECT_RATIO_STRETCH` and `kCAGravityResizeAspect`
+                    // center the image, so ask Vulkan for the same instead of the
+                    // platform's native gravity. If it isn't available, gravity
+                    // stays `0` (VUID-VkSwapchainPresentScalingCreateInfoKHR-presentGravityX-07765
+                    // requires both axes to be zero or both non-zero).
+                    let centered = vk::PresentGravityFlagsEXT::CENTERED;
+                    if scaling == vk::PresentScalingFlagsEXT::ASPECT_RATIO_STRETCH
+                        && caps.is_some_and(|caps| {
+                            caps.supported_present_gravity_x.contains(centered)
+                                && caps.supported_present_gravity_y.contains(centered)
+                        })
+                    {
+                        scaling_info = scaling_info
+                            .present_gravity_x(centered)
+                            .present_gravity_y(centered);
+                    }
+                    use_scaling_info = true;
+                } else {
+                    // `Auto` never reaches this block, and `wgpu-core` retries it
+                    // with the platform default when this mode is refused, so this
+                    // is only a diagnostic for the explicit-mode error.
+                    log::debug!(
+                        "this surface does not support present scaling {:?}",
+                        config.scaling_mode
+                    );
+                    return Err(crate::SurfaceError::UnsupportedScalingMode);
+                }
             }
         }
         if use_scaling_info {

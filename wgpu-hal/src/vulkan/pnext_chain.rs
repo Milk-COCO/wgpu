@@ -17,6 +17,25 @@ impl PnextChain {
         Self(chain.cast())
     }
 
+    /// Whether the chain contains a structure of `s_type`.
+    ///
+    /// # Safety
+    ///
+    /// The chain must still be valid.
+    pub(crate) unsafe fn contains(&self, s_type: vk::StructureType) -> bool {
+        unsafe {
+            let mut current = self.0;
+            while !current.is_null() {
+                let node = &*current;
+                if node.s_type == s_type {
+                    return true;
+                }
+                current = node.p_next;
+            }
+        }
+        false
+    }
+
     /// Splices this chain in front of `existing`, the current `p_next` of a
     /// Vulkan info struct, and returns the new chain head.
     ///
@@ -33,5 +52,34 @@ impl PnextChain {
             (*tail).p_next = existing.cast_mut().cast();
         }
         self.0.cast()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contains_finds_structure_type() {
+        let mut tail = vk::BaseOutStructure {
+            s_type: vk::StructureType::SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT,
+            p_next: core::ptr::null_mut(),
+            _marker: core::marker::PhantomData,
+        };
+        let mut head = vk::BaseOutStructure {
+            s_type: vk::StructureType::APPLICATION_INFO,
+            p_next: core::ptr::addr_of_mut!(tail),
+            _marker: core::marker::PhantomData,
+        };
+        let chain = PnextChain::new(core::ptr::addr_of_mut!(head).cast());
+
+        // SAFETY: both structures are live and form a valid chain.
+        assert!(unsafe {
+            chain.contains(vk::StructureType::SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT)
+        });
+        // SAFETY: as above.
+        assert!(!unsafe {
+            chain.contains(vk::StructureType::SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT)
+        });
     }
 }
